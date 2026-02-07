@@ -1,0 +1,177 @@
+name: Create React Native App
+
+on:
+  workflow_dispatch:  # Manual trigger
+  push:
+    branches:
+      - main
+
+jobs:
+  create-app:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install Expo CLI
+        run: npm install -g @expo/cli
+
+      - name: Create React Native App with Expo
+        run: npx create-expo-app@latest MyBluetoothAudioApp --template blank --yes
+        # This creates a new Expo app in a subfolder. Adjust if you want it in root.
+
+      - name: Move App to Root (if needed)
+        run: |
+          mv MyBluetoothAudioApp/* . && rm -rf MyBluetoothAudioApp
+          # This moves the app files to the repo root for simplicity.
+
+      - name: Install Required Libraries
+        run: |
+          npm install react-native-ble-plx react-native-sound react-native-permissions
+          npx expo install expo-av  # For audio in Expo
+
+      - name: Create App.js with Bluetooth and Audio Code
+        run: |
+          cat > App.js << 'EOF'
+          import React, { useState, useEffect } from 'react';
+          import { View, Text, Button, FlatList, Alert } from 'react-native';
+          import { BleManager } from 'react-native-ble-plx';
+          import Sound from 'react-native-sound';
+          import { requestMultiple, PERMISSIONS } from 'react-native-permissions';
+
+          export default function App() {
+            const [devices, setDevices] = useState([]);
+            const [connectedDevices, setConnectedDevices] = useState([]);
+            const manager = new BleManager();
+
+            useEffect(() => {
+              requestPermissions();
+              const subscription = manager.onStateChange((state) => {
+                if (state === 'PoweredOn') {
+                  scanDevices();
+                }
+              }, true);
+              return () => subscription.remove();
+            }, []);
+
+            const requestPermissions = async () => {
+              const result = await requestMultiple([
+                PERMISSIONS.ANDROID.BLUETOOTH_SCAN,
+                PERMISSIONS.ANDROID.BLUETOOTH_CONNECT,
+                PERMISSIONS.ANDROID.ACCESS_FINE_LOCATION,
+              ]);
+              console.log(result);
+            };
+
+            const scanDevices = () => {
+              manager.startDeviceScan(null, null, (error, device) => {
+                if (error) {
+                  console.log(error);
+                  return;
+                }
+                setDevices((prev) => [...prev.filter(d => d.id !== device.id), device]);
+              });
+              setTimeout(() => manager.stopDeviceScan(), 10000);  // Scan for 10 seconds
+            };
+
+            const connectToDevice = async (deviceId) => {
+              try {
+                const device = await manager.connectToDevice(deviceId);
+                await device.discoverAllServicesAndCharacteristics();
+                const services = await device.services();
+                // Read battery (example UUID for battery service)
+                const batteryService = services.find(s => s.uuid === '0000180f-0000-1000-8000-00805f9b34fb');
+                if (batteryService) {
+                  const characteristics = await device.characteristicsForService(batteryService.uuid);
+                  const batteryChar = characteristics.find(c => c.uuid === '00002a19-0000-1000-8000-00805f9b34fb');
+                  if (batteryChar) {
+                    const value = await device.readCharacteristicForService(batteryService.uuid, batteryChar.uuid);
+                    Alert.alert('Device Info', `Battery: ${parseInt(value.value, 16)}%`);
+                  }
+                }
+                // Infer type/features from services
+                const features = services.map(s => s.uuid).join(', ');
+                Alert.alert('Device Info', `Type/Features: ${features}`);
+                setConnectedDevices((prev) => [...prev, device]);
+              } catch (error) {
+                Alert.alert('Error', error.message);
+              }
+            };
+
+            const playAudioOnDevices = (filePath) => {
+              // Load and play audio locally (for demo). For multi-device, stream via BLE if supported.
+              const sound = new Sound(filePath, Sound.MAIN_BUNDLE, (error) => {
+                if (error) return Alert.alert('Error', error.message);
+                sound.play();
+                Alert.alert('Playing', 'Audio started on connected devices (simulated sync)');
+              });
+            };
+
+            return (
+              <View style={{ flex: 1, padding: 20 }}>
+                <Text>Bluetooth Devices:</Text>
+                <FlatList
+                  data={devices}
+                  keyExtractor={(item) => item.id}
+                  renderItem={({ item }) => (
+                    <View>
+                      <Text>{item.name || 'Unknown'} ({item.id})</Text>
+                      <Button title="Connect" onPress={() => connectToDevice(item.id)} />
+                    </View>
+                  )}
+                />
+                <Button title="Play Audio on Devices" onPress={() => playAudioOnDevices('path/to/audio.mp3')} />
+              </View>
+            );
+          }
+          EOF
+
+      - name: Create package.json Updates (if needed)
+        run: |
+          # Ensure scripts are set
+          npm pkg set scripts.start="expo start"
+          npm pkg set scripts.android="expo run:android"
+          npm pkg set scripts.ios="expo run:ios"
+
+      - name: Create Android Manifest Permissions
+        run: |
+          mkdir -p android/app/src/main
+          cat > android/app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.BLUETOOTH" />
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+            <application ...>
+              <!-- Your app config -->
+            </application>
+          </manifest>
+          EOF
+
+      - name: Create iOS Info.plist
+        run: |
+          mkdir -p ios/MyBluetoothAudioApp
+          cat > ios/MyBluetoothAudioApp/Info.plist << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0">
+            <dict>
+              <key>NSBluetoothAlwaysUsageDescription</key>
+              <string>App needs Bluetooth to connect to devices.</string>
+              <key>NSLocationWhenInUseUsageDescription</key>
+              <string>App needs location for Bluetooth scanning.</string>
+            </dict>
+          </plist>
+          EOF
+
+      - name: Commit and Push Changes
+        run: |
+          git config --global user.name "GitHub Action"
+          git config --global user.email "action@github.com"
+          git add .
+          git commit -m "Create React Native app with Bluetooth and audio features"
+          git push origin main
